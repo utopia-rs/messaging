@@ -1,127 +1,64 @@
-# Utopia Messaging
+# utopia-messaging
 
-> [!IMPORTANT]
-> This repository is a read-only mirror of [`crates/utopia/messaging`](https://github.com/appwrite/appwrite/tree/main/crates/utopia/messaging) in [appwrite/appwrite](https://github.com/appwrite/appwrite). Development happens there — please open issues and pull requests against appwrite/appwrite.
+Async SMS, push and Discord message types and delivery outcomes for Rust.
+Email delivery lives in `utopia-emails`.
 
-[![Discord](https://img.shields.io/discord/564160730845151244?label=discord)](https://discord.gg/GSeTUeA)
+`send` handles one batch and rejects oversized input before contacting a provider.
+`deliver` deduplicates a page of destinations, splits it at the adapter limit and
+tries each batch up to five times with exponential backoff and jitter. Only
+explicit transient failures enter the next request. Results follow the first
+occurrence of each destination. Treat `Unconfirmed` as a possible delivery.
+Reconcile it with the provider before deciding whether to send again.
 
-Email, SMS, push and chat messages sent through provider adapters (SMTP, SES, Mailgun, Sendgrid, Resend; Twilio, Vonage, Bird, WhatsApp and a dozen more SMS gateways with routing by calling code; FCM and APNs; Discord), with per-recipient results and send telemetry.
+Discord uses the destination in the webhook itself. Each call makes one POST.
 
-This library is maintained by the [Appwrite team](https://appwrite.io).
+```rust,no_run
+use utopia_messaging::chat::{Discord, Message};
 
-## Getting started
-
-```toml
-[dependencies]
-utopia-messaging = { git = "https://github.com/utopia-rs/messaging" }
-```
-
-# Getting started
-
-`utopia-messaging` sends email, text messages, push notifications and Discord messages through the provider an application configured: SMTP or an email API, one of a dozen SMS gateways, APNs or FCM. A message is checked when it is built, a send reports a result per recipient, and only input no provider could deliver is an error.
-
-## Build an email
-
-Every address is checked when the email is built, as are display names and extra headers. A recipient is a bare address or an entry with a display name.
-
-```rust
-use utopia_messaging::{Email, Reason, Recipient};
-
-let email = Email::builder(
-    [Recipient::named("john@example.test", "John Doe"), Recipient::from("jane@example.test")],
-    "Your order has shipped",
-    "It is on its way.",
-    "Acme",
-    "orders@example.test",
-)
-.header("List-Unsubscribe", "<https://example.test/u?token=abc>")
-.build()?;
-assert_eq!(email.to().len(), 2);
-assert_eq!(email.reply_to_email(), "orders@example.test");
-
-let refused = Email::builder(["john@c.c"], "Hi", "Body", "Acme", "orders@example.test").build().unwrap_err();
-assert!(matches!(refused, utopia_messaging::Error::Invalid { reason: Reason::RecipientDomainInvalid, .. }));
-```
-
-## Send a text message
-
-An adapter sends one kind of message through one provider. The response says how many recipients were reached, and why each of the others was not.
-
-```rust
-use utopia_messaging::sms::Twilio;
-use utopia_messaging::{Adapter, Message, Sms};
-
-let twilio = Twilio::new("AC123", "auth-token").with_from(Some("+15550000000".into()));
-let sent = twilio.send(&Message::from(Sms::new(["+15551234567"], "Your code is 123456"))).await?;
-let response = sent.response().expect("one adapter, one response");
-for result in response.details() {
-    println!("{}: {} {}", result.recipient, result.status.as_str(), result.error);
+async fn notify(webhook: &str) -> Result<usize, utopia_messaging::Error> {
+    let chat = Discord::new(webhook)?;
+    let message = Message { content: "Build complete".into(), ..Default::default() };
+    Ok(chat.send(&message).await?.delivered_to())
 }
 ```
 
-## Route text messages by country
+Use the default client for public endpoints. When injecting a client, disable
+redirects and automatic retries. Keep request tracing and body logging off.
+Run `cargo test -p utopia-messaging` to replay the local fixtures.
 
-`GeoSms` sends each recipient through the adapter registered for its calling code, the others through the default adapter, and reports each adapter's response by name.
+## SMS
 
-```rust
-use std::sync::Arc;
+Build a `sms::Sender` from a `sms::Provider` and pass it to `send` or `deliver`.
+Twilio, Vonage and Telnyx take one recipient. Bird, Msg91 and Inforu take 100.
+TextMagic, Telesign, Fast2SMS and the request catcher take 1000.
+`sms::GeoSms` groups by adapter instance and splits at the underlying limit.
+Use canonical E.164 destinations so formatting variants cannot defeat deduplication.
 
-use utopia_messaging::sms::{GeoSms, Msg91, Twilio, calling_code};
-use utopia_messaging::{Adapter, Message, Sms};
+```rust,no_run
+use utopia_messaging::{send, Sms, Response, Error, sms::{Provider, Sender}};
 
-let router = GeoSms::new(Arc::new(Twilio::new("AC123", "auth-token")))
-    .with_local(calling_code::INDIA, Arc::new(Msg91::new("SENDER", "auth-key", "template-id")));
-assert_eq!(calling_code::from_phone_number("+91 98765 43210"), Some("91"));
-let sent = router.send(&Message::from(Sms::new(["+919876543210", "+15551234567"], "123456"))).await?;
-```
-
-## Send email through SMTP
-
-The SMTP adapter tries each host of the list in order, and every recipient gets the server's own answer: one refused address does not fail the others, and a 5xx refusal is marked permanent.
-
-```rust
-use utopia_messaging::email::Smtp;
-use utopia_messaging::{Adapter, Email, Message};
-
-let smtp = Smtp::new("tls://smtp1.example.test:587;smtp2.example.test", 25)
-    .with_credentials("user", "secret")
-    .with_keep_alive(true);
-let email = Email::builder(["john@example.test"], "Hello", "Body", "Acme", "noreply@example.test").build()?;
-let sent = smtp.send(&Message::from(email)).await?;
-for result in sent.response().map(|r| r.details()).unwrap_or_default() {
-    if result.permanent {
-        println!("do not retry {}: {}", result.recipient, result.error);
-    }
+async fn send_sms(provider: Provider, number: String, content: String) -> Result<Response, Error> {
+    let sender = Sender::new(provider)?;
+    send(&sender, &Sms { content, ..Default::default() }, &[number]).await
 }
-smtp.disconnect().await;
 ```
 
-## Send a push notification
+## Push
 
-APNs and FCM sign their own tokens from the credentials given; every device token gets a result, and one the provider no longer knows reads `Expired device token`.
+Enable the `push` feature for `push::Apns`, `push::Fcm` and the local
+`push::Mock` request catcher. Both providers multiplex over HTTP/2. APNS uses a P-256 signing key.
+FCM accepts service account JSON and caches each access token until shortly before expiry. APNS reuses
+its signed token for up to 59 minutes. Both accept up to 5000 devices and send at most 25 requests at once.
+An expired device gets `Status::Expired`. A proven connection failure before sending, HTTP 429 or HTTP 503
+allows retry. Lost replies, HTTP 408, other 5xx responses and unexpected non-error statuses get
+`Status::Unconfirmed` and are never replayed. FCM 401 and the APNS reasons `ExpiredProviderToken` and
+`InvalidProviderToken` trigger one credential refresh and one retry for just the devices refused for that
+reason. A second token refusal is final. FCM exchanges the credential once for the retry batch.
+APNS signs a new token locally.
 
-```rust
-use utopia_messaging::push::Fcm;
-use utopia_messaging::{Adapter, Message, Priority, Push};
-
-let fcm = Fcm::new(service_account_json);
-let push = Push::builder(["device-token"]).title("Hello").body("You have a new message").priority(Priority::High).build()?;
-let sent = fcm.send(&Message::from(push)).await?;
-```
-
-## Count sends with telemetry
-
-Every send records how many recipients were reached and how many were not on the `messaging.send` counter, by provider, type and the message's origin.
-
-```rust
-use utopia_messaging::Configure;
-use utopia_messaging::sms::Twilio;
-use utopia_telemetry::MemoryTelemetry;
-
-let telemetry = MemoryTelemetry::default();
-let twilio = Twilio::new("AC123", "auth-token").with_telemetry(&telemetry);
-```
-
-## License
-
-BSD-3-Clause. See [LICENSE](LICENSE).
+Run `cargo test -p utopia-messaging --features push` to exercise local
+HTTP/2 negotiation, generated signing keys and recorded requests.
+With the repository PHP dependencies installed, run
+`php crates/utopia/messaging/tests/fixtures/push.php` from the repository root
+to verify the same payload fixtures against PHP. Both suites generate ephemeral
+signing keys and intercept all provider requests.
