@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.100"
 name = "utopia-messaging"
-version = "0.1.0"
+version = "0.1.1"
 build = false
 publish = true
 autolib = false
@@ -23,7 +23,7 @@ autotests = false
 autobenches = false
 description = "Async SMS, push and chat delivery with per-recipient outcomes."
 readme = "README.md"
-license = "BSD-3-Clause"
+license = "MIT"
 repository = "https://github.com/appwrite/appwrite"
 
 [package.metadata.utopia]
@@ -32,8 +32,8 @@ php-sync = "4ee583224b34386397c801d584615335fc39a2e6"
 
 [features]
 push = [
+    "dep:aws-lc-rs",
     "dep:futures-util",
-    "dep:ring",
     "utopia-client/http2",
 ]
 
@@ -55,6 +55,10 @@ path = "tests/sms.rs"
 
 [dependencies.async-trait]
 version = "0.1"
+
+[dependencies.aws-lc-rs]
+version = "1"
+optional = true
 
 [dependencies.base64]
 version = "0.22"
@@ -78,30 +82,27 @@ version = "0.10"
 features = ["thread_rng"]
 default-features = false
 
-[dependencies.ring]
-version = "0.17"
-optional = true
-
 [dependencies.serde]
 version = "1"
 features = ["derive"]
 
 [dependencies.serde_json]
-version = "1"
+version = "1.0.157"
 features = [
     "raw_value",
     "preserve_order",
     "float_roundtrip",
+    "unbounded_depth",
 ]
 
 [dependencies.thiserror]
 version = "2"
 
 [dependencies.utopia-async]
-version = "0.1.1"
+version = "0.1.2"
 
 [dependencies.utopia-client]
-version = "0.1.1"
+version = "0.1.2"
 
 [dev-dependencies.rsa]
 version = "0.10"
